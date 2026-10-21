@@ -72,6 +72,10 @@
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
+#include "sdkconfig.h"
+#if CONFIG_MUSE_TTS
+#include "muse_tts.h"
+#endif
 
 extern "C" {
 #include "cJSON.h"
@@ -146,6 +150,9 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 #define SPEECH_CHARS_PER_S 14              /* until the speech's length is known */
 #define TEXT_CHARS_PER_S 16                /* speaker off: reading pace, a little over speech */
 #define TEXT_HOLD_S 2                      /* speaker off: how long a message's last lines stay up */
+#define LOCAL_CHARS_PER_S 8                /* on-device speech: sanoTTS-jp says about 8 characters a second */
+#define LOCAL_SENTENCE_MAX 120             /* bytes; a longer run is cut at its last comma */
+#define LOCAL_PENDING_MAX 3                /* sentences in flight to muse_tts */
 
 #define PING_US (20 * 1000000LL)
 #define DEAD_US (60 * 1000000LL)           /* nothing from the server, pongs included */
@@ -343,6 +350,15 @@ struct turn_t {
 #if CONFIG_MUSE_PHOTO_NOTES
     char *photo;             /* base64 JPEG to send after the note's audio, freed once sent or dropped */
     size_t photo_len;
+#endif
+#if CONFIG_MUSE_TTS
+    /* On-device speech (muse_tts): tts_msg's text goes out a sentence at a time. */
+    bool local_tts;
+    size_t local_next;        /* the next byte of the message text to submit */
+    int local_pending;        /* sentences submitted and not yet received */
+    uint16_t local_chars[4];  /* their lengths in bytes, oldest first */
+    int16_t *local_pcm;       /* the buffer being moved into s_out */
+    size_t local_n, local_off;
 #endif
 };
 
@@ -1360,6 +1376,12 @@ static void turn_finish(void)
 #if CONFIG_MUSE_PHOTO_NOTES
     free(s_turn.photo);   /* never sent: the note was cancelled, failed or replaced */
     s_turn.photo = nullptr;
+#endif
+#if CONFIG_MUSE_TTS
+    muse_tts_cancel();
+    heap_caps_free(s_turn.local_pcm);
+    s_turn.local_pcm = nullptr;
+    s_turn.local_tts = false;
 #endif
 }
 
@@ -2609,6 +2631,23 @@ static void start_tts(void)
          * end. decode() plays it at the speaker's volume, captions following,
          * and finishes the message once it's drained.
          */
+#if CONFIG_MUSE_TTS
+        if (s_turn.texts && !s_turn.text && muse_settings_speaker_on()) {
+            /* Spoken here: sanoTTS-jp in muse_tts. The caption pace is a guess
+             * until the speech's length is known (decode_local sets it). */
+            m.pcm_start = s_turn.pcm_out;
+            m.pcm_frames = (uint32_t)(m.len * MIC_RATE / LOCAL_CHARS_PER_S);
+            m.tts = TTS_ACTIVE;
+            s_turn.tts_msg = i;
+            s_turn.silent = false;
+            s_turn.local_tts = true;
+            s_turn.local_next = 0;
+            s_turn.local_pending = 0;
+            ESP_LOGI(TAG, "speaking message %s (%u chars) on the device", m.id, (unsigned)m.len);
+            show_reply_start(m);
+            return;
+        }
+#endif
         m.pcm_start = s_turn.pcm_out;
         /* Paced to the text kept: a reply longer than CAPTION_TEXT shows what
          * was kept at reading pace, not stretched over the whole reply's time
@@ -2701,12 +2740,136 @@ static void pace_silently(void)
     }
 }
 
+#if CONFIG_MUSE_TTS
+/* One UTF-8 character's length at `p` (at most `left` bytes remain). */
+static size_t utf8_len(const char *p, size_t left)
+{
+    unsigned char c = (unsigned char)*p;
+    size_t n = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    return n < left ? n : left;
+}
+
+/*
+ * Speaks the message on the device: its text goes to muse_tts a sentence at a
+ * time (the next one synthesizes while this one plays: sanoTTS-jp runs at about
+ * real time here, so a sentence's latency is its own length), and each finished
+ * buffer is moved into the reply stream as it has room. A sentence the
+ * synthesizer can't say becomes silence at reading pace, so the captions still
+ * move.
+ */
+static void decode_local(void)
+{
+    msg_t &m = s_turn.msgs[s_turn.tts_msg];
+    const char *text = s_turn.texts + (size_t)s_turn.tts_msg * TEXT_MAX;
+    const size_t len = strlen(text);
+
+    while (s_turn.local_pending < LOCAL_PENDING_MAX && s_turn.local_next < len) {
+        size_t start = s_turn.local_next;
+        while (start < len && (text[start] == ' ' || text[start] == '\n')) {
+            start++;
+        }
+        if (start >= len) {
+            s_turn.local_next = len;
+            break;
+        }
+        size_t end = start, comma = 0, cut = 0;
+        while (end < len && end - start < LOCAL_SENTENCE_MAX) {
+            const unsigned char c = (unsigned char)text[end];
+            const size_t n = utf8_len(text + end, len - end);
+            bool stop = c == '\n' || c == '!' || c == '?' ||
+                        (c == '.' && (end + 1 >= len || text[end + 1] == ' ' || text[end + 1] == '\n'));
+            if (n == 3 && c == 0xE3 && (unsigned char)text[end + 1] == 0x80) {
+                stop = stop || (unsigned char)text[end + 2] == 0x82;                    /* 。 */
+                if ((unsigned char)text[end + 2] == 0x81) {
+                    comma = end + n;                                                     /* 、 */
+                }
+            } else if (n == 3 && c == 0xEF && (unsigned char)text[end + 1] == 0xBC) {
+                stop = stop || (unsigned char)text[end + 2] == 0x81 || (unsigned char)text[end + 2] == 0x9F;   /* ！？ */
+            }
+            end += n;
+            if (stop) {
+                cut = end;
+                break;
+            }
+        }
+        if (!cut) {
+            cut = end >= len ? end : (comma > start ? comma : end);
+        }
+        char sentence[LOCAL_SENTENCE_MAX + 8];
+        size_t n = cut - start < sizeof(sentence) - 1 ? cut - start : sizeof(sentence) - 1;
+        memcpy(sentence, text + start, n);
+        sentence[n] = '\0';
+        if (!muse_tts_submit(sentence)) {
+            break;   /* the queue is full: next time */
+        }
+        s_turn.local_chars[s_turn.local_pending++] = (uint16_t)(cut - start);
+        s_turn.local_next = cut;
+    }
+
+    for (;;) {
+        if (!s_turn.local_pcm) {
+            int16_t *pcm = nullptr;
+            size_t n = 0;
+            if (!s_turn.local_pending || !muse_tts_poll(&pcm, &n)) {
+                break;
+            }
+            const size_t chars = s_turn.local_chars[0];
+            memmove(s_turn.local_chars, s_turn.local_chars + 1, (LOCAL_PENDING_MAX) * sizeof(uint16_t));
+            s_turn.local_pending--;
+            if (!pcm) {
+                /* Reading pace for a sentence that didn't speak (3 bytes to a character). */
+                n = chars / 3 * MIC_RATE / TEXT_CHARS_PER_S + 1;
+                pcm = static_cast<int16_t *>(heap_caps_calloc(n, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                if (!pcm) {
+                    continue;
+                }
+                ESP_LOGW(TAG, "a sentence wasn't spoken; %u frames of silence in its place", (unsigned)n);
+            }
+            s_turn.local_pcm = pcm;
+            s_turn.local_n = n;
+            s_turn.local_off = 0;
+        }
+        const size_t room = xStreamBufferSpacesAvailable(s_out) / sizeof(int16_t);
+        if (!room) {
+            break;
+        }
+        const size_t take = s_turn.local_n - s_turn.local_off < room ? s_turn.local_n - s_turn.local_off : room;
+        if (s_turn.gen == s_gen.load()) {
+            mark(M_AUDIO);
+            xStreamBufferSend(s_out, s_turn.local_pcm + s_turn.local_off, take * sizeof(int16_t), 0);
+        }
+        s_turn.pcm_out += take;
+        s_turn.local_off += take;
+        if (s_turn.local_off < s_turn.local_n) {
+            break;
+        }
+        heap_caps_free(s_turn.local_pcm);
+        s_turn.local_pcm = nullptr;
+    }
+
+    if (s_turn.local_next >= len && !s_turn.local_pending && !s_turn.local_pcm) {
+        m.pcm_frames = s_turn.pcm_out - m.pcm_start;
+        m.tts = TTS_FINISHED;
+        s_turn.tts_msg = -1;
+        s_turn.local_tts = false;
+        ESP_LOGI(TAG, "message %s spoken: %.1f s of audio for %u chars", m.id, (double)m.pcm_frames / MIC_RATE,
+                 (unsigned)m.len);
+    }
+}
+#endif
+
 /* Decodes buffered MP3 while the reply buffer has room. */
 static void decode(void)
 {
     if (s_turn.tts_msg < 0) {
         return;
     }
+#if CONFIG_MUSE_TTS
+    if (s_turn.local_tts) {
+        decode_local();
+        return;
+    }
+#endif
     if (s_turn.silent) {
         pace_silently();
         return;

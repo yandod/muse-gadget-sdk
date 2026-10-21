@@ -1,0 +1,80 @@
+menu "Muse on-device TTS (experimental)"
+
+    config MUSE_TTS_SANO
+        bool "Speak Japanese on the device with sanoTTS-jp (bench experiment)"
+        depends on IDF_TARGET_ESP32S3 && SPIRAM
+        default n
+        help
+            Builds the sanoTTS-jp C99 core (MIT, github.com/ayutaz/sanoTTS-jp)
+            into the firmware and adds a ">tts=<kana>" console command that
+            speaks the text through the speaker. Kana only for now (hiragana
+            and the sanoTTS accent marks), no kanji dictionary.
+
+            The model weights are not part of this repository and are not
+            MIT: flash saanotts-jp-v4-int8.bin to the "model" partition
+            (partitions_muse_tts.csv) and read its LICENSE-MODEL.md first.
+            It needs an ESP32-S3 (the core's integer SIMD is S3-only).
+
+    config MUSE_TTS
+        bool
+        default y if MUSE_TTS_SANO || MUSE_TTS_GEMINI
+
+    config MUSE_TTS_SANO_SRC
+        string "Path to a sanoTTS-jp checkout (tag v1.2.0)"
+        depends on MUSE_TTS_SANO
+        default ""
+        help
+            The directory holding csrc/ and esp32/components/saanotts_core/.
+
+    config MUSE_TTS_GEMINI
+        bool "Speak replies with Gemini TTS (cloud); sanoTTS is the fallback when enabled"
+        depends on IDF_TARGET_ESP32S3 && SPIRAM
+        default n
+        help
+            Each sentence goes to Google's Gemini TTS over HTTPS, and sanoTTS
+            speaks it instead when that fails (no network, quota, a bad key).
+            Needs an API key from Google AI Studio and sends the text of
+            Muse's replies to Google.
+
+    config MUSE_TTS_GEMINI_API_KEY
+        string "Gemini API key"
+        depends on MUSE_TTS_GEMINI
+        default ""
+        help
+            Kept in the firmware image and in the build's sdkconfig. Set it
+            in the build directory's sdkconfig only, and never commit it.
+
+    config MUSE_TTS_GEMINI_PARALLEL
+        int "Sentences requested at once"
+        depends on MUSE_TTS_GEMINI
+        range 1 3
+        default 2
+        help
+            Gemini takes about four seconds to answer however short the
+            sentence, so a reply's next sentences are requested while the
+            first one plays. Each takes a connection and about 350 KB of
+            PSRAM while it runs.
+
+    config MUSE_TTS_GEMINI_MODEL
+        string "Gemini TTS model"
+        depends on MUSE_TTS_GEMINI
+        default "gemini-3.8-flash-tts"
+
+    config MUSE_TTS_GEMINI_VOICE
+        string "Gemini prebuilt voice"
+        depends on MUSE_TTS_GEMINI
+        default "Kore"
+
+    config MUSE_TTS_SANO_KANJI
+        bool "Read kanji and katakana (needs the dictionary partition)"
+        depends on MUSE_TTS_SANO
+        default n
+        help
+            Adds sanoTTS-jp's on-device morphological analysis and accent
+            estimation (the vendored Open JTalk, modified BSD) and maps a
+            dictionary from the "dict" partition, so ">tts=" takes ordinary
+            Japanese text. Flash k1-dict-228000-8mb.bin (7,123,088 B, about 1%
+            of phonemes read differently from the host) to 0x8F0000 of
+            partitions_muse_tts.csv. About 250 KB more app, 136 KB arena.
+
+endmenu

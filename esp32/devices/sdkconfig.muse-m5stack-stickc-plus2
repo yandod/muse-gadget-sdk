@@ -44,3 +44,6 @@ CONFIG_BTDM_CTRL_MODE_BTDM=n
 CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=1
 # Two-button menu.
 CONFIG_LV_FONT_MONTSERRAT_12=y
+# Captions and replies in Japanese and Chinese; the fallback font lives in
+# flash (about 850 KB, the 3.9 MB app slot has room), not RAM.
+CONFIG_MUSE_CJK_FONT=y

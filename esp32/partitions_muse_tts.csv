@@ -1,0 +1,32 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# partitions_muse.csv plus a "model" partition for the on-device TTS experiment
+# (CONFIG_MUSE_TTS_SANO, components/muse_tts): 16 MB flash. Every existing
+# offset is unchanged; the model starts on a 64 KB boundary, which keeps the
+# blob 16-byte aligned once mapped (an unaligned load faults on the S3).
+# Flash it with: esptool write-flash 0x830000 saanotts-jp-v4-int8.bin
+# The "dict" partition (CONFIG_MUSE_TTS_SANO_KANJI) holds sanoTTS-jp's 8 MB
+# dictionary k1-dict-228000-8mb.bin (7,123,088 B): esptool write-flash 0x8F0000.
+# The 16 MB dictionary (13.7 MB) doesn't fit beside two 4 MB app slots.
+# Name,    Type, SubType, Offset,   Size,    Flags
+nvs,       data, nvs,     0x11000,  0xC000,
+otadata,   data, ota,     0x1D000,  0x2000,
+phy_init,  data, phy,     0x1F000,  0x1000,
+ota_0,     app,  ota_0,   0x20000,  4M,
+ota_1,     app,  ota_1,   0x420000, 4M,
+prod_data, data, 0x40,    0x820000, 0x1000,
+prod_bak,  data, 0x41,    0x821000, 0x1000,
+model,     data, 0x42,    0x830000, 0xC0000,
+dict,      data, 0x41,    0x8F0000, 0x6D0000,

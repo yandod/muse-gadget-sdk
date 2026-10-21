@@ -113,6 +113,9 @@
 #include "muse_app_view.h"
 #include "board_capabilities.h"
 #endif
+#if CONFIG_MUSE_TTS
+#include "muse_tts.h"
+#endif
 #if CONFIG_MUSE_WATCHER_CAMERA
 #include "boards/watcher_camera.h"
 #endif
@@ -3076,6 +3079,18 @@ static bool console_command(char *line, bool whole)
     if (muse_perf_console(line)) {
         return true;   /* bench gestures: swipe=, drag=, mark= */
     }
+#if CONFIG_MUSE_TTS
+    if (!strncmp(line, "tts=", 4)) {
+        muse_state_poke();
+        muse_tts_request(line + 4);
+        return true;
+    }
+    if (!strncmp(line, "say=", 4)) {
+        muse_state_poke();
+        muse_tts_say(line + 4);
+        return true;
+    }
+#endif
     if (strncmp(line, "chat", 4) != 0) {
         return false;
     }

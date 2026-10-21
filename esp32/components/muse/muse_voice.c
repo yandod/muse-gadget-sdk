@@ -440,6 +440,25 @@ const char *muse_voice_call_hint(void)
     }
 }
 
+#if CONFIG_MUSE_TTS
+#include "muse_tts.h"
+
+/* Speech from the on-device TTS task: handed over here so that only this task
+ * touches muse_audio_*. Plays when idle; frees the buffer. */
+static int16_t *volatile s_play_pcm;
+static volatile size_t s_play_n;
+
+static void play_pcm(int16_t *pcm, size_t frames)
+{
+    int16_t *old = s_play_pcm;
+    s_play_pcm = NULL;
+    heap_caps_free(old);   /* an unplayed earlier one */
+    s_play_n = frames;
+    s_play_pcm = pcm;
+    muse_state_nudge();
+}
+#endif
+
 /*
  * Pre-roll: while idle the mic keeps running into this ring, so a recording
  * can start a little before the press. People start talking as they press,
@@ -2687,6 +2706,18 @@ static void voice_task(void *arg)
                 }
                 continue;
             }
+#if CONFIG_MUSE_TTS
+            if (s_play_pcm) {
+                int16_t *pcm = s_play_pcm;
+                size_t n = s_play_n;
+                s_play_pcm = NULL;
+                for (size_t i = 0; i < n; i += MUSE_AUDIO_CHUNK) {
+                    muse_audio_write(pcm + i, n - i < MUSE_AUDIO_CHUNK ? n - i : MUSE_AUDIO_CHUNK);
+                }
+                heap_caps_free(pcm);
+                pre_reset();
+            }
+#endif
             /* The 20 ms read paces this loop. */
             idle_capture(false);
             if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
@@ -2939,6 +2970,9 @@ void muse_voice_seed_preroll(const int16_t *pcm, size_t frames)
 esp_err_t muse_voice_start(QueueHandle_t queue)
 {
     s_queue = queue;
+#if CONFIG_MUSE_TTS
+    muse_tts_set_sink(play_pcm);
+#endif
     s_pre = heap_caps_malloc(PRE_CAP_CHUNKS * sizeof(pre_chunk_t), MUSE_BIG_CAPS);
     if (!s_pre || muse_audio_init(muse_settings_volume(), muse_settings_mic_gain()) != ESP_OK) {
         muse_state_set_mode(MUSE_MODE_ERROR);

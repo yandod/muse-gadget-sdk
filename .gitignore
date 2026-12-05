@@ -25,3 +25,6 @@ muse-simulator.ppm
 # Local gadget provisioning and original-device flash backups.
 .sdk-token
 /backups/
+
+# locally built firmware images
+/firmware/

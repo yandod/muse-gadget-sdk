@@ -16,8 +16,9 @@ __pycache__/
 .venv/
 build/
 
-# Claude Code
-.claude/
+# Claude Code (skills are shared; local settings are not)
+.claude/*
+!.claude/skills/
 # Interactive simulator screenshot.
 muse-simulator.ppm
 
